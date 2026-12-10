@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+#%# family=contrib
+#%# capabilities=autoconf
+"""
+munin-tasmota - Universal Munin multigraph plugin & cmd-node wrapper for Tasmota devices
+License: GPLv2
+"""
+import json, os, re, sys, urllib.parse, urllib.request
+
+def load_plugin_conf(path="/etc/munin/plugin-conf.d/tasmota"):
+    if not os.path.isfile(path):
+        return
+    section_ok = True
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    section_ok = line[1:-1].strip() in ("tasmota", "tasmota*")
+                    continue
+                if section_ok and line.startswith("env."):
+                    kv = line[4:].split("=", 1)
+                    if len(kv) == 2:
+                        os.environ.setdefault(kv[0].strip(), kv[1].strip())
+    except OSError:
+        pass
+
+load_plugin_conf()
+TARGET_HOST = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.environ.get("tasmota_host", "")
+TIMEOUT = int(os.environ.get("tasmota_timeout", "12"))
+USER = os.environ.get("tasmota_user", "")
+PASSWORD = os.environ.get("tasmota_password", "")
+LANG = os.environ.get("tasmota_lang", "de").lower()
+
+TEXTS = {
+    "en": {
+        "uptime_title": "Uptime", "uptime_vlabel": "Days", "uptime": "Uptime",
+        "wifi_title": "WiFi Signal Strength", "wifi_vlabel": "dBm", "rssi": "RSSI",
+        "relay_title": "Relay State", "relay_vlabel": "State (0=OFF / 1=ON)", "relay": "Relay",
+        "switch_title": "Switch State", "switch_vlabel": "State (0=OFF / 1=ON)", "switch": "Switch",
+        "shutter_title": "Shutter Position", "shutter_vlabel": "Percent (%)", "shutter": "Shutter",
+        "dali_title": "DALI Light State & Dimmer", "dali_vlabel": "Percent (%) / State", "dimmer": "Dimmer (%)", "dali_pwr": "DALI Power (0/100)",
+        "temp_title": "Device Temperature", "temp_vlabel": "Celsius",
+        "power_title": "Active & Apparent Power", "power_vlabel": "Watt / VA", "active": "Active Power (W)", "apparent": "Apparent Power (VA)",
+        "energy_title": "Energy Consumption (Average Power)", "energy_vlabel": "Watts", "energy": "Energy",
+        "volt_title": "Mains Voltage", "volt_vlabel": "Volt", "volt": "Voltage",
+        "curr_title": "Mains Current", "curr_vlabel": "Ampere", "curr": "Current",
+    },
+    "de": {
+        "uptime_title": "Laufzeit", "uptime_vlabel": "Tage", "uptime": "Laufzeit",
+        "wifi_title": "WLAN-Signalstärke", "wifi_vlabel": "dBm", "rssi": "Signalstärke (RSSI)",
+        "relay_title": "Relaiszustand", "relay_vlabel": "Status (0=AUS / 1=EIN)", "relay": "Relais",
+        "switch_title": "Schalterzustand", "switch_vlabel": "Status (0=AUS / 1=EIN)", "switch": "Schalter",
+        "shutter_title": "Rollo-Behanghöhe", "shutter_vlabel": "Prozent (%)", "shutter": "Rollo",
+        "dali_title": "DALI-Lichtsteuerung & Dimmer", "dali_vlabel": "Prozent (%) / Status", "dimmer": "Dimmer (%)", "dali_pwr": "DALI Ein/Aus (0/100)",
+        "temp_title": "Gerätetemperatur", "temp_vlabel": "Grad Celsius",
+        "power_title": "Wirk- & Scheinleistung", "power_vlabel": "Watt / VA", "active": "Wirkleistung (W)", "apparent": "Scheinleistung (VA)",
+        "energy_title": "Energieverbrauch (Durchschnittsleistung)", "energy_vlabel": "Watt", "energy": "Energie",
+        "volt_title": "Netzspannung", "volt_vlabel": "Volt", "volt": "Spannung",
+        "curr_title": "Netzstrom", "curr_vlabel": "Ampere", "curr": "Stromstärke",
+    },
+}
+T = TEXTS.get(LANG, TEXTS["de"])
+
+def fetch_status(host):
+    params = {"cmnd": "Status 0"}
+    if USER:
+        params["user"] = USER
+        params["password"] = PASSWORD
+    url = f"http://{host}/cm?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(url, headers={"User-Agent": "munin-tasmota/1.2"})
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def get_relays(sts):
+    relays = [("power1", f"{T['relay']} 1", sts["POWER"])] if "POWER" in sts else []
+    idx = 1
+    while f"POWER{idx}" in sts:
+        relays.append((f"power{idx}", f"{T['relay']} {idx}", sts[f"POWER{idx}"]))
+        idx += 1
+    return relays
+
+def get_switches(sns):
+    switches, idx = [], 1
+    while f"Switch{idx}" in sns:
+        switches.append((f"switch{idx}", f"{T['switch']} {idx}", sns[f"Switch{idx}"]))
+        idx += 1
+    return switches
+
+def get_shutters(sns):
+    shutters, idx = [], 1
+    while f"Shutter{idx}" in sns and isinstance(sns[f"Shutter{idx}"], dict):
+        shutters.append((f"shutter{idx}", f"{T['shutter']} {idx}", sns[f"Shutter{idx}"]))
+        idx += 1
+    return shutters
+
+def get_temperatures(sns):
+    temps = []
+    for sec, content in sns.items():
+        if isinstance(content, dict):
+            for k, v in content.items():
+                if k.startswith("Temperature") and isinstance(v, (int, float)):
+                    label = f"{sec} {k}" if sec != "ANALOG" else ("Temperatur" if LANG == "de" else k)
+                    field = re.sub(r"[^a-zA-Z0-9_]", "_", f"{sec}_{k}").lower()
+                    temps.append((field, label, v))
+    return temps
+
+def sum_val(val):
+    if isinstance(val, list):
+        nums = [x for x in val if isinstance(x, (int, float))]
+        return sum(nums) if nums else None
+    return val if isinstance(val, (int, float)) else None
+
+def get_graphs(data):
+    graphs = ["tasmota_uptime", "tasmota_wifi"]
+    sts, sns = data.get("StatusSTS", {}), data.get("StatusSNS", {})
+    if get_relays(sts): graphs.append("tasmota_relay")
+    if get_switches(sns): graphs.append("tasmota_switch")
+    if get_shutters(sns): graphs.append("tasmota_shutter")
+    if isinstance(sns.get("DALI"), dict): graphs.append("tasmota_dali")
+    if get_temperatures(sns): graphs.append("tasmota_temp")
+    en = sns.get("ENERGY")
+    if isinstance(en, dict):
+        graphs.append("tasmota_power")
+        if en.get("Total") is not None: graphs.append("tasmota_energy")
+        if isinstance(en.get("Voltage"), (int, float)) and en.get("Voltage") > 0:
+            graphs += ["tasmota_voltage", "tasmota_current"]
+    return graphs
+
+def build_config(data, target=None):
+    graphs = get_graphs(data)
+    sts, sns = data.get("StatusSTS", {}), data.get("StatusSNS", {})
+    out = []
+    if target in (None, "tasmota_uptime"):
+        if target is None: out.append("multigraph tasmota_uptime")
+        out += [f"graph_title {T['uptime_title']}", "graph_args --base 1000 -l 0", "graph_scale no", f"graph_vlabel {T['uptime_vlabel']}", "graph_category system", f"uptime.label {T['uptime']}", "uptime.min 0", "uptime.draw AREA"]
+    if target in (None, "tasmota_wifi") and "tasmota_wifi" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_wifi")
+        out += [f"graph_title {T['wifi_title']}", "graph_args --base 1000", f"graph_vlabel {T['wifi_vlabel']}", "graph_category network", f"rssi.label {T['rssi']}", "rssi.draw LINE2", "rssi.warning -82:", "rssi.critical -90:"]
+    if target in (None, "tasmota_relay") and "tasmota_relay" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_relay")
+        out += [f"graph_title {T['relay_title']}", "graph_args --base 1000 --lower-limit 0 --upper-limit 1 --rigid", f"graph_vlabel {T['relay_vlabel']}", "graph_category sensors"]
+        for i, (fid, lbl, _) in enumerate(get_relays(sts)):
+            out += [f"{fid}.label {lbl}", f"{fid}.draw {'AREA' if i == 0 else 'LINE2'}"]
+    if target in (None, "tasmota_switch") and "tasmota_switch" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_switch")
+        out += [f"graph_title {T['switch_title']}", "graph_args --base 1000 --lower-limit 0 --upper-limit 1 --rigid", f"graph_vlabel {T['switch_vlabel']}", "graph_category sensors"]
+        for i, (fid, lbl, _) in enumerate(get_switches(sns)):
+            out += [f"{fid}.label {lbl}", f"{fid}.draw {'AREA' if i == 0 else 'LINE2'}"]
+    if target in (None, "tasmota_switch") and "tasmota_switch" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_switch")
+        for fid, _, st in get_switches(sns):
+            out.append(f"{fid}.value {1 if str(st).upper() in ('ON', '1', 'TRUE') else 0}")
+    if target in (None, "tasmota_shutter") and "tasmota_shutter" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_shutter")
+        out += [f"graph_title {T['shutter_title']}", "graph_args --base 1000 --lower-limit 0 --upper-limit 100 --rigid", f"graph_vlabel {T['shutter_vlabel']}", "graph_category sensors"]
+        for fid, lbl, _ in get_shutters(sns):
+            out += [f"{fid}.label {lbl}", f"{fid}.draw AREA"]
+    if target in (None, "tasmota_dali") and "tasmota_dali" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_dali")
+        out += [f"graph_title {T['dali_title']}", "graph_args --base 1000 --lower-limit 0 --upper-limit 100 --rigid", f"graph_vlabel {T['dali_vlabel']}", "graph_category sensors", f"dimmer.label {T['dimmer']}", "dimmer.draw AREA", f"power.label {T['dali_pwr']}", "power.draw LINE2"]
+    if target in (None, "tasmota_temp") and "tasmota_temp" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_temp")
+        out += [f"graph_title {T['temp_title']}", "graph_args --base 1000", f"graph_vlabel {T['temp_vlabel']}", "graph_category sensors"]
+        for fid, lbl, _ in get_temperatures(sns):
+            out += [f"{fid}.label {lbl}", f"{fid}.draw LINE2", f"{fid}.warning 65", f"{fid}.critical 75"]
+    if target in (None, "tasmota_power") and "tasmota_power" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_power")
+        out += [f"graph_title {T['power_title']}", "graph_args --base 1000 -l 0", f"graph_vlabel {T['power_vlabel']}", "graph_category sensors", f"active.label {T['active']}", "active.draw AREA", "active.colour 00CC00", f"apparent.label {T['apparent']}", "apparent.draw LINE2", "apparent.colour 0066FF"]
+    if target in (None, "tasmota_energy") and "tasmota_energy" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_energy")
+        out += [f"graph_title {T['energy_title']}", "graph_args --base 1000 -l 0", f"graph_vlabel {T['energy_vlabel']}", "graph_category sensors", f"energy.label {T['energy']}", "energy.type DERIVE", "energy.min 0", "energy.draw AREA"]
+    if target in (None, "tasmota_voltage") and "tasmota_voltage" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_voltage")
+        out += [f"graph_title {T['volt_title']}", "graph_args --base 1000 --lower-limit 200 --upper-limit 255", f"graph_vlabel {T['volt_vlabel']}", "graph_category sensors", f"voltage.label {T['volt']}", "voltage.draw LINE2", "voltage.warning 215:248", "voltage.critical 207:253"]
+    if target in (None, "tasmota_current") and "tasmota_current" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_current")
+        out += [f"graph_title {T['curr_title']}", "graph_args --base 1000 -l 0", f"graph_vlabel {T['curr_vlabel']}", "graph_category sensors", f"current.label {T['curr']}", "current.draw LINE2", "current.warning 0:15", "current.critical 0:16"]
+    return "\n".join(out)
+
+def build_values(data, target=None):
+    graphs = get_graphs(data)
+    sts, sns = data.get("StatusSTS", {}), data.get("StatusSNS", {})
+    en, wifi = sns.get("ENERGY", {}), sts.get("Wifi", {})
+    out = []
+    if target in (None, "tasmota_uptime"):
+        if target is None: out.append("multigraph tasmota_uptime")
+        sec = sts.get("UptimeSec")
+        out.append(f"uptime.value {sec / 86400.0:.4f}" if isinstance(sec, (int, float)) else "uptime.value U")
+    if target in (None, "tasmota_wifi") and "tasmota_wifi" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_wifi")
+        out.append(f"rssi.value {wifi.get('Signal', wifi.get('RSSI', 'U'))}")
+    if target in (None, "tasmota_relay") and "tasmota_relay" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_relay")
+        for fid, _, st in get_relays(sts):
+            out.append(f"{fid}.value {1 if str(st).upper() in ('ON', '1', 'TRUE') else 0}")
+    if target in (None, "tasmota_switch") and "tasmota_switch" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_switch")
+        out += [f"graph_title {T['switch_title']}", "graph_args --base 1000 --lower-limit 0 --upper-limit 1 --rigid", f"graph_vlabel {T['switch_vlabel']}", "graph_category sensors"]
+        for i, (fid, lbl, _) in enumerate(get_switches(sns)):
+            out += [f"{fid}.label {lbl}", f"{fid}.draw {'AREA' if i == 0 else 'LINE2'}"]
+    if target in (None, "tasmota_switch") and "tasmota_switch" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_switch")
+        for fid, _, st in get_switches(sns):
+            out.append(f"{fid}.value {1 if str(st).upper() in ('ON', '1', 'TRUE') else 0}")
+    if target in (None, "tasmota_shutter") and "tasmota_shutter" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_shutter")
+        for fid, _, sh in get_shutters(sns):
+            pos = sh.get("Position")
+            out.append(f"{fid}.value {pos if isinstance(pos, (int, float)) else 'U'}")
+    if target in (None, "tasmota_dali") and "tasmota_dali" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_dali")
+        dali = sns.get("DALI", {})
+        dim = dali.get("Dimmer")
+        out.append(f"dimmer.value {dim if isinstance(dim, (int, float)) else 'U'}")
+        out.append(f"power.value {100 if str(dali.get('Power', 'OFF')).upper() in ('ON', '1', 'TRUE') else 0}")
+    if target in (None, "tasmota_temp") and "tasmota_temp" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_temp")
+        for fid, _, temp in get_temperatures(sns):
+            out.append(f"{fid}.value {temp}")
+    if target in (None, "tasmota_power") and "tasmota_power" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_power")
+        act = en.get("PowerTotal") if en.get("PowerTotal") is not None else sum_val(en.get("Power"))
+        app = sum_val(en.get("ApparentPower"))
+        out.append(f"active.value {act if act is not None else 'U'}")
+        out.append(f"apparent.value {app if app is not None else 'U'}")
+    if target in (None, "tasmota_energy") and "tasmota_energy" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_energy")
+        tot = sum_val(en.get("Total"))
+        out.append(f"energy.value {int(float(tot) * 3600000.0)}" if tot is not None else "energy.value U")
+    if target in (None, "tasmota_voltage") and "tasmota_voltage" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_voltage")
+        v = sum_val(en.get("Voltage"))
+        out.append(f"voltage.value {v if v is not None else 'U'}")
+    if target in (None, "tasmota_current") and "tasmota_current" in graphs:
+        if target is None: out.append("\nmultigraph tasmota_current")
+        c = sum_val(en.get("Current"))
+        out.append(f"current.value {c if c is not None else 'U'}")
+    return "\n".join(out)
+
+def run_node(node_name):
+    try: data = fetch_status(node_name)
+    except Exception as exc:
+        sys.stderr.write(f"Error fetching {node_name}: {exc}\n")
+        sys.exit(1)
+    graphs = get_graphs(data)
+    print(f"# munin node at {node_name}", flush=True)
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line: continue
+        parts = line.split()
+        cmd = parts[0].lower()
+        if cmd == "cap": print("cap multigraph", flush=True)
+        elif cmd == "nodes": print(f"{node_name}\n.", flush=True)
+        elif cmd == "list": print(" ".join(graphs), flush=True)
+        elif cmd == "config": print(build_config(data, parts[1] if len(parts) > 1 else None) + "\n.", flush=True)
+        elif cmd == "fetch": print(build_values(data, parts[1] if len(parts) > 1 else None) + "\n.", flush=True)
+        elif cmd == "version": print("munin-tasmota node version: 1.2", flush=True)
+        elif cmd == "quit": break
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="latin-1")
+    if len(sys.argv) > 1 and sys.argv[1] == "autoconf": print("yes")
+    elif TARGET_HOST: run_node(TARGET_HOST)
