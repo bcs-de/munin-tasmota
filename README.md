@@ -20,15 +20,19 @@ Universal Munin multigraph plugin and `cmd://` node wrapper for **Tasmota device
 1. Copy `munin-tasmota` to `/usr/local/bin/munin-tasmota` and run `chmod +x /usr/local/bin/munin-tasmota`.
 2. Add your Tasmota hosts to `/etc/munin/munin-conf.d/tasmota.conf`:
 
+```
     [rollo-eg-bad.fritz.box]
         address cmd:///usr/local/bin/munin-tasmota rollo-eg-bad.fritz.box
         use_node_name yes
+```
 
 3. Optional configuration in `/etc/munin/plugin-conf.d/tasmota` (`de` is default, `en` optional):
 
+```
     [tasmota*]
         env.tasmota_lang de
         env.tasmota_timeout 12
+```
 
 ## License
 
